@@ -1,0 +1,13 @@
+{
+	"name": "OSMAutoDrone-GCP-extractor",
+	"webodmMinVersion": "0.7.1",
+	"description": "OSM AutoDrone GCP extractor plugin",
+	"version": "0.1.0",
+	"author": "Simon Janelle-Bombardier",
+	"email": "osmautodrone@usherbrooke.ca",
+	"repository": "TBD",
+	"tags": ["gcp", "lidar", "dsm", "ground control points"],
+	"homepage": "N/A",
+	"experimental": true,
+	"deprecated": false
+}

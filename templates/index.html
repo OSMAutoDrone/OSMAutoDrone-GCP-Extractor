@@ -1,0 +1,404 @@
+{% extends "app/plugins/templates/base.html" %}
+{% block content %}
+<style>
+  .gcpx { max-width: 760px; }
+  .gcpx h3 { margin-top: 0; }
+  .gcpx .lead-sm { color: #777; margin-bottom: 24px; }
+  .gcpx fieldset { margin-bottom: 8px; }
+  .gcpx .hint { font-weight: normal; color: #888; margin-left: 6px; font-size: 12px; }
+  .gcpx .input-group .form-control { font-family: Consolas, Menlo, monospace; font-size: 13px; }
+  .gcpx-status { margin-top: 18px; }
+  .gcpx-result pre { max-height: 320px; overflow: auto; font-size: 12px; margin-bottom: 0; }
+  .gcpx-result dl { margin-bottom: 12px; }
+  .gcpx-result dt { float: left; width: 110px; clear: left; color: #777; font-weight: normal; }
+  .gcpx-result dd { margin-left: 120px; word-break: break-all; }
+
+  /* File browser modal */
+  .gcpx-modal { position: fixed; inset: 0; z-index: 2000; background: rgba(0,0,0,.45);
+                display: flex; align-items: center; justify-content: center; padding: 16px; }
+  .gcpx-modal[hidden] { display: none; }
+  .gcpx-dialog { background: #fff; color: #333; width: 640px; max-width: 100%; max-height: 90vh;
+                 display: flex; flex-direction: column; border-radius: 4px; box-shadow: 0 8px 30px rgba(0,0,0,.3); }
+  .gcpx-head, .gcpx-foot { padding: 12px 16px; display: flex; align-items: center; gap: 8px; }
+  .gcpx-head { border-bottom: 1px solid #e5e5e5; justify-content: space-between; }
+  .gcpx-head strong { font-size: 16px; }
+  .gcpx-pathbar { display: flex; gap: 6px; padding: 10px 16px 6px; }
+  .gcpx-pathbar input { font-family: Consolas, Menlo, monospace; font-size: 12px; }
+  .gcpx-list { list-style: none; margin: 0 16px; padding: 0; border: 1px solid #ddd; border-radius: 3px;
+               overflow-y: auto; min-height: 260px; flex: 1; }
+  .gcpx-list li { padding: 6px 10px; cursor: pointer; user-select: none; display: flex; gap: 8px; align-items: center;
+                  border-bottom: 1px solid #f2f2f2; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .gcpx-list li:hover { background: #f5f8fb; }
+  .gcpx-list li.sel { background: #3c8dbc; color: #fff; }
+  .gcpx-list li .fa { width: 16px; text-align: center; color: #c9a227; }
+  .gcpx-list li[data-type="file"] .fa { color: #7a8a99; }
+  .gcpx-list li.sel .fa { color: #fff; }
+  .gcpx-list .empty { color: #999; cursor: default; justify-content: center; border: 0; }
+  .gcpx-list .empty:hover { background: none; }
+  .gcpx-save { padding: 10px 16px 0; display: flex; gap: 8px; align-items: center; }
+  .gcpx-save label { margin: 0; white-space: nowrap; font-weight: normal; }
+  .gcpx-foot { border-top: 1px solid #e5e5e5; margin-top: 12px; }
+  .gcpx-foot .info { flex: 1; color: #777; font-size: 12px; }
+</style>
+
+<div class="gcpx">
+  <h3><i class="fa fa-crosshairs"></i> GCP Extractor</h3>
+  <p class="lead-sm">Generate a ground control point file (gcp_list.txt) from georeferenced images and a lidar DSM.</p>
+
+  {% if not is_admin %}
+  <div class="alert alert-warning">Only administrators can browse the server's files and run this tool.</div>
+  {% endif %}
+
+  <form id="gcpx-form" novalidate autocomplete="off">
+    <fieldset>
+      <legend>Inputs</legend>
+
+      <div class="form-group" data-field="dsm">
+        <label for="gcpx-dsm">DSM file <span class="hint">lidar elevation model, GeoTIFF</span></label>
+        <div class="input-group">
+          <input type="text" class="form-control" id="gcpx-dsm" placeholder="D:\data\lidar_dsm.tif" spellcheck="false">
+          <span class="input-group-btn">
+            <button type="button" class="btn btn-default" data-browse="dsm"><i class="fa fa-file-o"></i> Browse…</button>
+          </span>
+        </div>
+        <span class="help-block"></span>
+      </div>
+
+      <div class="form-group" data-field="images">
+        <label for="gcpx-images">Georeferenced images folder <span class="hint">.jpg, .tif, .png, .dng</span></label>
+        <div class="input-group">
+          <input type="text" class="form-control" id="gcpx-images" placeholder="D:\data\flight_01\images" spellcheck="false">
+          <span class="input-group-btn">
+            <button type="button" class="btn btn-default" data-browse="images"><i class="fa fa-folder-open-o"></i> Browse…</button>
+          </span>
+        </div>
+        <span class="help-block"></span>
+      </div>
+
+      <div class="form-group" data-field="camera">
+        <label for="gcpx-camera">Camera parameters <span class="hint">JSON file</span></label>
+        <div class="input-group">
+          <input type="text" class="form-control" id="gcpx-camera" placeholder="D:\data\cameras.json" spellcheck="false">
+          <span class="input-group-btn">
+            <button type="button" class="btn btn-default" data-browse="camera"><i class="fa fa-file-code-o"></i> Browse…</button>
+          </span>
+        </div>
+        <span class="help-block"></span>
+      </div>
+    </fieldset>
+
+    <fieldset>
+      <legend>Output</legend>
+      <div class="form-group" data-field="output">
+        <label for="gcpx-output">GCP file location <span class="hint">text file</span></label>
+        <div class="input-group">
+          <input type="text" class="form-control" id="gcpx-output" placeholder="D:\data\gcp_list.txt" spellcheck="false">
+          <span class="input-group-btn">
+            <button type="button" class="btn btn-default" data-browse="output"><i class="fa fa-floppy-o"></i> Browse…</button>
+          </span>
+        </div>
+        <span class="help-block"></span>
+      </div>
+      <div class="checkbox">
+        <label><input type="checkbox" id="gcpx-overwrite"> Overwrite the file if it already exists</label>
+      </div>
+    </fieldset>
+
+    <button type="submit" class="btn btn-primary" id="gcpx-run" {% if not is_admin %}disabled{% endif %}>
+      <i class="fa fa-play"></i> Generate GCP file
+    </button>
+  </form>
+
+  <div class="gcpx-status" id="gcpx-status" aria-live="polite"></div>
+</div>
+
+<!-- File browser -->
+<div class="gcpx-modal" id="gcpx-modal" hidden>
+  <div class="gcpx-dialog" role="dialog" aria-modal="true" aria-labelledby="gcpx-modal-title">
+    <div class="gcpx-head">
+      <strong id="gcpx-modal-title">Select file</strong>
+      <button type="button" class="close" data-close aria-label="Close">&times;</button>
+    </div>
+    <div class="gcpx-pathbar">
+      <button type="button" class="btn btn-default btn-sm" id="gcpx-up" title="Up one level"><i class="fa fa-level-up"></i></button>
+      <button type="button" class="btn btn-default btn-sm" id="gcpx-roots" title="Drives"><i class="fa fa-hdd-o"></i></button>
+      <input type="text" class="form-control input-sm" id="gcpx-path" spellcheck="false" placeholder="Type a path and press Enter">
+    </div>
+    <ul class="gcpx-list" id="gcpx-list" role="listbox"></ul>
+    <div class="gcpx-save" id="gcpx-save" hidden>
+      <label for="gcpx-save-name">File name</label>
+      <input type="text" class="form-control input-sm" id="gcpx-save-name" value="gcp_list.txt" spellcheck="false">
+    </div>
+    <div class="gcpx-foot">
+      <span class="info" id="gcpx-info"></span>
+      <button type="button" class="btn btn-default" data-close>Cancel</button>
+      <button type="button" class="btn btn-primary" id="gcpx-select">Select</button>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+  var BASE = "{{ base_url|escapejs }}";
+  var CSRF = "{{ csrf_token|escapejs }}";
+  var FIELDS = ["dsm", "images", "camera", "output"];
+  var KINDS = {
+    dsm:    { title: "Select DSM file",                    mode: "file" },
+    images: { title: "Select georeferenced images folder", mode: "folder" },
+    camera: { title: "Select camera parameters JSON",      mode: "file" },
+    output: { title: "Save GCP file as",                   mode: "save" }
+  };
+  var STORE = "gcpx.lastPaths";
+
+  function $(id) { return document.getElementById(id); }
+  function input(f) { return $("gcpx-" + f); }
+  function esc(s) {
+    return String(s).replace(/[&<>"']/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+    });
+  }
+
+  // Restore last-used paths
+  try {
+    var saved = JSON.parse(localStorage.getItem(STORE) || "{}");
+    FIELDS.forEach(function (f) { if (saved[f] && !input(f).value) input(f).value = saved[f]; });
+  } catch (e) {}
+
+  function savePaths() {
+    try {
+      var o = {};
+      FIELDS.forEach(function (f) { o[f] = input(f).value.trim(); });
+      localStorage.setItem(STORE, JSON.stringify(o));
+    } catch (e) {}
+  }
+
+  function setFieldError(f, msg) {
+    var g = document.querySelector('[data-field="' + f + '"]');
+    g.classList.toggle("has-error", !!msg);
+    g.querySelector(".help-block").textContent = msg || "";
+  }
+  FIELDS.forEach(function (f) {
+    input(f).addEventListener("input", function () { setFieldError(f, ""); });
+  });
+
+  // ---------- File browser ----------
+  var modal = $("gcpx-modal"), list = $("gcpx-list"), pathInput = $("gcpx-path"),
+      info = $("gcpx-info"), selectBtn = $("gcpx-select"), saveRow = $("gcpx-save"),
+      saveName = $("gcpx-save-name");
+  var st = { kind: null, path: "", parent: null, sep: "\\", selected: null, lastFocus: null };
+
+  function openBrowser(kind) {
+    st.kind = kind;
+    st.selected = null;
+    st.lastFocus = document.activeElement;
+    var k = KINDS[kind];
+    $("gcpx-modal-title").textContent = k.title;
+    saveRow.hidden = k.mode !== "save";
+    selectBtn.textContent = k.mode === "save" ? "Save here" : "Select";
+    var current = input(kind).value.trim();
+    if (k.mode === "save" && current) {
+      var name = current.split(/[\\/]/).pop();
+      if (name) saveName.value = name;
+    }
+    modal.hidden = false;
+    load(current);
+  }
+
+  function closeBrowser() {
+    modal.hidden = true;
+    if (st.lastFocus) st.lastFocus.focus();
+  }
+
+  function load(path) {
+    list.innerHTML = '<li class="empty"><i class="fa fa-spinner fa-spin"></i>&nbsp;Loading…</li>';
+    info.textContent = "";
+    var url = BASE + "browse/?kind=" + encodeURIComponent(st.kind) + "&path=" + encodeURIComponent(path || "");
+    fetch(url, { credentials: "same-origin" })
+      .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })
+      .then(function (res) {
+        if (!res.ok) throw new Error(res.d.error || "Could not list folder.");
+        render(res.d);
+      })
+      .catch(function (e) {
+        list.innerHTML = '<li class="empty text-danger">' + esc(e.message) + "</li>";
+      });
+  }
+
+  function render(d) {
+    st.path = d.path; st.parent = d.parent; st.sep = d.sep || st.sep; st.selected = null;
+    pathInput.value = d.path;
+    $("gcpx-up").disabled = d.parent === null;
+    list.innerHTML = "";
+    if (!d.entries.length) {
+      list.innerHTML = '<li class="empty">' +
+        (KINDS[st.kind].mode === "folder" ? "No subfolders" : "No matching files") + "</li>";
+    }
+    d.entries.forEach(function (e) {
+      var li = document.createElement("li");
+      li.setAttribute("role", "option");
+      li.dataset.type = e.type;
+      li.dataset.path = e.path;
+      var icon = e.type === "drive" ? "fa-hdd-o" : e.type === "dir" ? "fa-folder" : "fa-file-o";
+      li.innerHTML = '<i class="fa ' + icon + '"></i><span>' + esc(e.name) + "</span>";
+      li.title = e.path;
+      if (e.type === "file" && d.selected && e.name === d.selected) select(li);
+      list.appendChild(li);
+    });
+    var sel = list.querySelector(".sel");
+    if (sel) sel.scrollIntoView({ block: "nearest" });
+    updateFooter(d);
+  }
+
+  function updateFooter(d) {
+    var mode = KINDS[st.kind].mode;
+    if (mode === "folder" && st.path) {
+      info.textContent = d.image_count + " image" + (d.image_count === 1 ? "" : "s") + " in this folder";
+    } else if (!st.path) {
+      info.textContent = "Choose a drive";
+    } else {
+      info.textContent = "";
+    }
+    refreshSelectBtn();
+  }
+
+  function refreshSelectBtn() {
+    var mode = KINDS[st.kind].mode;
+    selectBtn.disabled =
+      (mode === "file" && !st.selected) ||
+      (mode !== "file" && !st.path) ||
+      (mode === "save" && !saveName.value.trim());
+  }
+
+  function select(li) {
+    Array.prototype.forEach.call(list.querySelectorAll(".sel"), function (x) { x.classList.remove("sel"); });
+    li.classList.add("sel");
+    st.selected = li.dataset.path;
+    if (KINDS[st.kind].mode === "save") saveName.value = li.querySelector("span").textContent;
+    refreshSelectBtn();
+  }
+
+  function joinPath(dir, name) {
+    return /[\\/]$/.test(dir) ? dir + name : dir + st.sep + name;
+  }
+
+  function confirmSelection() {
+    var mode = KINDS[st.kind].mode, value;
+    if (mode === "file") {
+      if (!st.selected) return;
+      value = st.selected;
+    } else if (mode === "folder") {
+      if (!st.path) return;
+      value = st.path;
+    } else {
+      var name = saveName.value.trim();
+      if (!st.path || !name) return;
+      if (!/\.[^.\\/]+$/.test(name)) name += ".txt";
+      value = joinPath(st.path, name);
+    }
+    input(st.kind).value = value;
+    setFieldError(st.kind, "");
+    savePaths();
+    closeBrowser();
+  }
+
+  list.addEventListener("click", function (ev) {
+    var li = ev.target.closest("li[data-path]");
+    if (!li) return;
+    if (li.dataset.type === "file") select(li);
+    else load(li.dataset.path);
+  });
+  list.addEventListener("dblclick", function (ev) {
+    var li = ev.target.closest('li[data-type="file"]');
+    if (li) { select(li); confirmSelection(); }
+  });
+  $("gcpx-up").addEventListener("click", function () { if (st.parent !== null) load(st.parent); });
+  $("gcpx-roots").addEventListener("click", function () { load(""); });
+  pathInput.addEventListener("keydown", function (ev) {
+    if (ev.key === "Enter") { ev.preventDefault(); load(pathInput.value.trim()); }
+  });
+  saveName.addEventListener("input", refreshSelectBtn);
+  saveName.addEventListener("keydown", function (ev) {
+    if (ev.key === "Enter") { ev.preventDefault(); confirmSelection(); }
+  });
+  selectBtn.addEventListener("click", confirmSelection);
+  Array.prototype.forEach.call(modal.querySelectorAll("[data-close]"), function (b) {
+    b.addEventListener("click", closeBrowser);
+  });
+  modal.addEventListener("click", function (ev) { if (ev.target === modal) closeBrowser(); });
+  document.addEventListener("keydown", function (ev) {
+    if (ev.key === "Escape" && !modal.hidden) closeBrowser();
+  });
+  Array.prototype.forEach.call(document.querySelectorAll("[data-browse]"), function (b) {
+    b.addEventListener("click", function () { openBrowser(b.dataset.browse); });
+  });
+
+  // ---------- Run ----------
+  var form = $("gcpx-form"), runBtn = $("gcpx-run"), status = $("gcpx-status");
+
+  function showStatus(html) { status.innerHTML = html; }
+
+  form.addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    var payload = { overwrite: $("gcpx-overwrite").checked }, missing = false;
+    FIELDS.forEach(function (f) {
+      payload[f] = input(f).value.trim();
+      if (!payload[f]) { setFieldError(f, "Required."); missing = true; }
+      else setFieldError(f, "");
+    });
+    if (missing) return;
+    savePaths();
+
+    runBtn.disabled = true;
+    var runLabel = runBtn.innerHTML;
+    runBtn.innerHTML = '<i class="fa fa-spinner fa-spin"></i> Generating…';
+    showStatus("");
+
+    fetch(BASE + "run/", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", "X-CSRFToken": CSRF },
+      body: JSON.stringify(payload)
+    })
+      .then(function (r) {
+        return r.json().catch(function () { return { error: "Server error (" + r.status + ")." }; })
+          .then(function (d) { return { ok: r.ok, d: d }; });
+      })
+      .then(function (res) {
+        var d = res.d;
+        if (!res.ok) {
+          if (d.errors) {
+            Object.keys(d.errors).forEach(function (f) { setFieldError(f, d.errors[f]); });
+            var first = document.querySelector(".has-error input");
+            if (first) first.focus();
+            return;
+          }
+          throw new Error(d.error || "Something went wrong.");
+        }
+        input("output").value = d.output;
+        savePaths();
+        var warn = (d.warnings || []).map(function (w) {
+          return '<div class="alert alert-warning" style="margin:12px 0 0">' + esc(w) + "</div>";
+        }).join("");
+        showStatus(
+          '<div class="panel panel-success gcpx-result"><div class="panel-heading">' +
+          '<i class="fa fa-check"></i> GCP file written</div><div class="panel-body">' +
+          "<dl><dt>File</dt><dd><code>" + esc(d.output) + "</code></dd>" +
+          "<dt>Images</dt><dd>" + d.image_count + "</dd>" +
+          "<dt>GCPs</dt><dd>" + d.gcp_count + " (" + (d.observation_count || 0) + " image observations)</dd></dl>" +
+          (d.preview && d.preview.length
+            ? "<pre>" + esc(d.preview.join("\n")) + "</pre>" : "") +
+          warn + "</div></div>"
+        );
+      })
+      .catch(function (e) {
+        showStatus('<div class="alert alert-danger"><i class="fa fa-exclamation-triangle"></i> ' + esc(e.message) + "</div>");
+      })
+      .then(function () {
+        runBtn.disabled = false;
+        runBtn.innerHTML = runLabel;
+      });
+  });
+})();
+</script>
+{% endblock %}
