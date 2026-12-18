@@ -24,12 +24,20 @@ Position comes from the EXIF GPS tags (lat, lon, altitude).
 Method
 ------
 1. Read every image's position/attitude and convert positions to the DSM CRS.
-2. Split the survey area into grid cells; in each cell pick the flattest DSM
-   point (flat ground = small height error if the image position is a bit off).
-3. Project each candidate into every image with the camera model (lens
+2. Coverage map: on a light preview of the DSM, count how many images see each
+   spot. Only ground seen by at least MIN_IMAGES_PER_GCP images is searched.
+3. Split the covered ground into grid cells sized so a typical image footprint
+   holds about 2 x TARGET_GCPS_PER_IMAGE cells. Each cell is read from the DSM
+   at FULL resolution (no resampling), one cell at a time, and its flattest
+   covered point becomes a candidate.
+4. Project each candidate into every image with the camera model (lens
    distortion included), drop it where it falls outside the frame or is hidden
-   behind higher ground/buildings (ray traced through the DSM).
-4. Keep candidates seen in at least MIN_IMAGES_PER_GCP images.
+   behind higher ground/buildings (ray traced through a full-resolution DSM
+   window around the point).
+5. Keep candidates seen in at least MIN_IMAGES_PER_GCP images.
+6. Images with fewer than TARGET_GCPS_PER_IMAGE GCPs get extra candidates from a
+   finer grid inside their own footprint (cell side halved, up to DENSIFY_LEVELS
+   times). Images that still fall short are listed in the warnings.
 
 Output: the ODM gcp_list.txt format
 
@@ -37,7 +45,7 @@ Output: the ODM gcp_list.txt format
     geo_x geo_y geo_z im_x im_y image_name gcp_name
 
 Accuracy note: pixel positions are predicted from the image georeference, so
-they are only as good as the GPS position, altitude and heading of each image.
+they are only as good as the GPS position, altitude and XMP attitude of each image.
 The elevations come from the lidar DSM.
 
 Can also be run outside WebODM:
@@ -51,19 +59,27 @@ from datetime import datetime
 import numpy as np
 
 # ---------------------------------------------------------------- settings
-TARGET_GCPS = 30            # approx. number of grid cells (one candidate per cell)
+TARGET_GCPS_PER_IMAGE = 5   # GCPs wanted in EACH image (values below 5 are raised to 5)
+DENSIFY_LEVELS = 3          # how many times the grid may be refined for images that fall short
 MIN_IMAGES_PER_GCP = 3      # a GCP must be visible in at least this many images
 EDGE_MARGIN = 0.05          # ignore this fraction of the image at each border
 MAX_SLOPE_DEG = 8.0         # candidates must be flatter than this
 OCCLUSION_TOLERANCE_M = 0.5
 ALTITUDE_OFFSET_M = 0.0     # added to EXIF GPS altitude to match the DSM vertical datum
-MAX_DSM_PIXELS = 4000000    # DSM is resampled to at most this many pixels for the search
+COVERAGE_PIXELS = 250000    # size of the DSM preview used only to map image coverage
+OCCLUSION_MAX_DIST_M = 150  # how far from a point the occlusion check looks for obstacles
 
-# XMP camera attitude tags, tried in order: (yaw tag, pitch tag, roll tag, pitch of a nadir view).
+# XMP camera attitude tags, tried in order:
+#   (label, yaw tag, pitch tag, roll tag, pitch of a nadir view)
+# pitch/roll tag None = camera assumed straight down (stabilized nadir gimbal), roll 0.
+# A tag set whose values are all exactly 0 is treated as missing (some DJI drones,
+# e.g. the Mini 2 / FC7303, write 0/0/0 placeholders for the gimbal).
 # Add your own tag names here if your camera software uses different ones.
 XMP_ATTITUDE_TAGS = [
-    ("drone-dji:GimbalYawDegree", "drone-dji:GimbalPitchDegree", "drone-dji:GimbalRollDegree", -90.0),
-    ("Camera:Yaw", "Camera:Pitch", "Camera:Roll", 0.0),
+    ("DJI gimbal", "drone-dji:GimbalYawDegree", "drone-dji:GimbalPitchDegree",
+     "drone-dji:GimbalRollDegree", -90.0),
+    ("Camera", "Camera:Yaw", "Camera:Pitch", "Camera:Roll", 0.0),
+    ("DJI flight yaw, camera straight down", "drone-dji:FlightYawDegree", None, None, -90.0),
 ]
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".tif", ".tiff", ".png", ".dng"}
@@ -102,12 +118,19 @@ def _xmp_value(xmp, tag):
 def read_xmp_attitude(xmp):
     """Return (yaw, pitch, roll, tag set name) with pitch converted to the DJI convention
     (-90 = straight down), or None if no complete tag set is present."""
-    for yaw_tag, pitch_tag, roll_tag, nadir_pitch in XMP_ATTITUDE_TAGS:
-        yaw, pitch = _xmp_value(xmp, yaw_tag), _xmp_value(xmp, pitch_tag)
-        if yaw is None or pitch is None:
+    for label, yaw_tag, pitch_tag, roll_tag, nadir_pitch in XMP_ATTITUDE_TAGS:
+        yaw = _xmp_value(xmp, yaw_tag)
+        if yaw is None:
             continue
-        roll = _xmp_value(xmp, roll_tag) or 0.0
-        return yaw, pitch - nadir_pitch - 90.0, roll, yaw_tag.split(":")[0]
+        if pitch_tag is None:
+            return yaw, -90.0, 0.0, label
+        pitch = _xmp_value(xmp, pitch_tag)
+        if pitch is None:
+            continue
+        roll = (_xmp_value(xmp, roll_tag) if roll_tag else None) or 0.0
+        if yaw == 0.0 and pitch == 0.0 and roll == 0.0:
+            continue                      # placeholder values, not a real attitude
+        return yaw, pitch - nadir_pitch - 90.0, roll, label
     return None
 
 
@@ -331,7 +354,8 @@ def slope_deg(r):
 
 
 def _load_dsm(path, bounds, max_pixels):
-    """Read the DSM inside bounds (minx, miny, maxx, maxy), resampled to <= max_pixels.
+    """Read the DSM inside bounds (minx, miny, maxx, maxy), resampled to <= max_pixels
+    (max_pixels=None: full resolution).
     Returns (Raster, crs, full_res_sampler)."""
     try:
         import rasterio
@@ -364,7 +388,7 @@ def _load_dsm(path, bounds, max_pixels):
             raise GCPExtractionError("The DSM does not cover the area of the images "
                                      "(check that both use the same region / CRS).")
         w, h = c1 - c0, r1 - r0
-        scale = max(1.0, math.sqrt(w * h / float(max_pixels)))
+        scale = 1.0 if max_pixels is None else max(1.0, math.sqrt(w * h / float(max_pixels)))
         ow, oh = max(3, int(math.ceil(w / scale))), max(3, int(math.ceil(h / scale)))
         data = src.read(1, window=Window(c0, r0, w, h), out_shape=(oh, ow),
                         resampling=Resampling.average, masked=True)
@@ -394,74 +418,38 @@ def _crs_string(crs):
     return "EPSG:{}".format(epsg) if epsg else crs.to_proj4()
 
 
-# ================================================================ heading
-def _bearing(dx, dy):
-    return math.degrees(math.atan2(dx, dy)) % 360.0
-
-
-def _angdiff(a, b):
-    return abs((a - b + 180.0) % 360.0 - 180.0)
-
-
-def assign_headings(metas, xs, ys, convergence):
-    """Fill meta['grid_yaw'] (degrees clockwise from grid north). Returns list of skipped names."""
-    order = sorted(range(len(metas)),
-                   key=lambda i: (metas[i]["time"] is None, metas[i]["time"] or 0, metas[i]["name"]))
-    skipped = []
-    for k, i in enumerate(order):
-        m = metas[i]
-        if m["yaw"] is not None:
-            m["grid_yaw"] = (m["yaw"] + convergence[i]) % 360.0
-            continue
-        legs = []
-        for j in ((order[k - 1], i) if k > 0 else None, (i, order[k + 1]) if k + 1 < len(order) else None):
-            if j is None:
-                continue
-            a, b = j
-            dx, dy = xs[b] - xs[a], ys[b] - ys[a]
-            if math.hypot(dx, dy) >= MIN_STEP_M:
-                legs.append(_bearing(dx, dy))
-            else:
-                legs.append(None)
-        valid = [l for l in legs if l is not None]
-        if not valid or (len(legs) == 2 and (None in legs or _angdiff(*legs) > MAX_TURN_DEG)):
-            m["grid_yaw"] = None
-            skipped.append(m["name"])
-            continue
-        if len(valid) == 2:
-            s = sum(math.sin(math.radians(v)) for v in valid)
-            c = sum(math.cos(math.radians(v)) for v in valid)
-            m["grid_yaw"] = _bearing(s, c)
-        else:
-            m["grid_yaw"] = valid[0]
-        m["yaw_src"] = "path"
-    return skipped
-
-
 # ================================================================ candidates & visibility
-def select_candidates(dsm, area, n_cells):
-    """One flattest point per grid cell inside area (minx, miny, maxx, maxy)."""
-    slope = slope_deg(dsm)
-    minx, miny, maxx, maxy = area
-    side = math.sqrt(max((maxx - minx) * (maxy - miny), 1.0) / float(n_cells))
-    H, W = dsm.a.shape
-    rr, cc = np.mgrid[0:H, 0:W]
-    X, Y = dsm.xy(rr, cc)
-    # need valid neighbours for a stable slope: erode nodata by one pixel
+def covered_lookup(cover, xs, ys):
+    """Coverage count for a grid of x (columns) and y (rows) coordinates, nearest preview pixel."""
+    H, W = cover.a.shape
+    ci = np.floor((xs - cover.x0) / cover.px).astype(int)
+    ri = np.floor((cover.y0 - ys) / cover.py).astype(int)
+    out = np.zeros((len(ys), len(xs)))
+    okc, okr = (ci >= 0) & (ci < W), (ri >= 0) & (ri < H)
+    out[np.ix_(okr, okc)] = cover.a[np.ix_(ri[okr], ci[okc])]
+    return out
+
+
+def best_in_cell(win, cell, cover):
+    """Flattest full-resolution pixel of win inside cell (minx, miny, maxx, maxy) that enough
+    images see. Returns (x, y, z) or None."""
+    H, W = win.a.shape
+    if H < 3 or W < 3:
+        return None
+    slope = slope_deg(win)
+    xs = win.x0 + (np.arange(W) + 0.5) * win.px
+    ys = win.y0 - (np.arange(H) + 0.5) * win.py
+    minx, miny, maxx, maxy = cell
     valid = np.isfinite(slope) & (slope <= MAX_SLOPE_DEG)
-    valid[0, :] = valid[-1, :] = valid[:, 0] = valid[:, -1] = False
-    valid &= (X >= minx) & (X <= maxx) & (Y >= miny) & (Y <= maxy)
+    valid[0, :] = valid[-1, :] = valid[:, 0] = valid[:, -1] = False     # one-sided gradient
+    valid &= ((ys >= miny) & (ys < maxy))[:, None] & ((xs >= minx) & (xs < maxx))[None, :]
     if not valid.any():
-        return np.empty((0, 2))
-    gi = np.floor((X - minx) / side).astype(int)
-    gj = np.floor((Y - miny) / side).astype(int)
-    key = gi * 100000 + gj
-    k, s, x, y = key[valid], slope[valid], X[valid], Y[valid]
-    idx = np.lexsort((s, k))                 # by cell, then slope
-    first = np.ones(len(idx), bool)
-    first[1:] = k[idx][1:] != k[idx][:-1]
-    sel = idx[first]
-    return np.column_stack([x[sel], y[sel]])
+        return None
+    valid &= covered_lookup(cover, xs, ys) >= MIN_IMAGES_PER_GCP
+    if not valid.any():
+        return None
+    r, c = np.unravel_index(np.argmin(np.where(valid, slope, np.inf)), slope.shape)
+    return xs[c], ys[r], float(win.a[r, c])
 
 
 def occluded(dsm, p, cam, top, step):
@@ -521,12 +509,12 @@ def extract_gcps(dsm_path, image_paths, cameras, output_path,
         raise GCPExtractionError(
             "None of the images has camera yaw/pitch/roll in its XMP metadata (looked for: {}). "
             "Add your tag names to XMP_ATTITUDE_TAGS in gcp_extractor.py.".format(
-                ", ".join(t[0] for t in XMP_ATTITUDE_TAGS)))
+                ", ".join(t[1] for t in XMP_ATTITUDE_TAGS)))
     srcs = {}
     for m in metas:
         srcs[m["attitude"][3]] = srcs.get(m["attitude"][3], 0) + 1
     warnings.append("Camera attitude from XMP: " + ", ".join(
-        "{} tags ({} images)".format(k, v) for k, v in srcs.items()) + ".")
+        "{} ({} images)".format(k, v) for k, v in srcs.items()) + ".")
 
     cams, mismatch = [], False
     for m in metas:
@@ -575,26 +563,118 @@ def extract_gcps(dsm_path, image_paths, cameras, output_path,
         radius = max(radius, agl[i] * math.tan(reach) * 1.1)
     area = (xs.min() - radius, ys.min() - radius, xs.max() + radius, ys.max() + radius)
 
-    dsm, crs, sample_full = load_dsm(dsm_path, area, MAX_DSM_PIXELS)
-    step = max(dsm.px, dsm.py)
-    top = float(np.nanmax(dsm.a))
+    target = max(5, int(TARGET_GCPS_PER_IMAGE))
+    names = [m["name"] for m in metas]
 
-    # --- candidates
-    cand = select_candidates(dsm, area, TARGET_GCPS)
-    if len(cand) == 0:
-        raise GCPExtractionError("No flat ground found in the DSM (slope < {} deg).".format(MAX_SLOPE_DEG))
-    cz = sample_full(cand[:, 0], cand[:, 1])
-    cz = np.where(np.isnan(cz), dsm.height(cand[:, 0], cand[:, 1]), cz)
-    keep = ~np.isnan(cz)
-    pts = np.column_stack([cand[keep], cz[keep]])
-
-    # --- visibility
-    obs = [[] for _ in range(len(pts))]
+    # --- coverage: which ground each image sees (light DSM preview, used only to decide where to search)
+    prev, crs, _ = load_dsm(dsm_path, area, COVERAGE_PIXELS)
+    H, W = prev.a.shape
+    gx = prev.x0 + (np.arange(W) + 0.5) * prev.px
+    gy = prev.y0 - (np.arange(H) + 0.5) * prev.py
+    GX, GY = np.meshgrid(gx, gy)
+    ppts = np.column_stack([GX.ravel(), GY.ravel(), prev.a.ravel()])
+    fin = np.isfinite(ppts[:, 2])
+    sees, count = {}, np.zeros(len(ppts))
     for i in usable:
-        u, v, ok = project_points(cams[i], rots[i], cam_xyz[i], pts)
-        for j in np.nonzero(ok)[0]:
-            if not occluded(dsm, pts[j], cam_xyz[i], top, step):
-                obs[j].append((u[j], v[j], metas[i]["name"]))
+        ok = np.zeros(len(ppts), bool)
+        ok[fin] = project_points(cams[i], rots[i], cam_xyz[i], ppts[fin])[2]
+        sees[i] = ok
+        count += ok
+    cover = Raster(count.reshape(H, W), prev.x0, prev.y0, prev.px, prev.py)
+    covered = count >= MIN_IMAGES_PER_GCP
+    if not covered.any():
+        raise GCPExtractionError("No ground is seen by {} or more images. Check the image positions, "
+                                 "altitudes and attitudes.".format(MIN_IMAGES_PER_GCP))
+
+    # --- base grid: a typical image footprint holds about 2 x target cells
+    foot = np.array([sees[i].sum() for i in usable], float) * prev.px * prev.py
+    typical = float(np.median(foot[foot > 0])) if (foot > 0).any() else float(covered.sum()) * prev.px * prev.py
+    side0 = math.sqrt(typical / (2.0 * target))
+
+    def cells_for(mask, side):
+        cx, cy = ppts[mask, 0], ppts[mask, 1]
+        return set(zip(np.floor((cx - area[0]) / side).astype(int).tolist(),
+                       np.floor((cy - area[1]) / side).astype(int).tolist()))
+
+    tried = np.empty((0, 2))
+    pad = 2.0
+
+    def search(cells, side):
+        """Flattest covered full-resolution point of each cell not already searched."""
+        found = []
+        for gi, gj in sorted(cells):
+            cell = (area[0] + gi * side, area[1] + gj * side,
+                    area[0] + (gi + 1) * side, area[1] + (gj + 1) * side)
+            if len(tried) and np.any((tried[:, 0] >= cell[0]) & (tried[:, 0] < cell[2]) &
+                                     (tried[:, 1] >= cell[1]) & (tried[:, 1] < cell[3])):
+                continue                                  # this ground was already searched
+            try:
+                win, _, _ = load_dsm(dsm_path, (cell[0] - pad, cell[1] - pad,
+                                                cell[2] + pad, cell[3] + pad), None)
+            except GCPExtractionError:
+                continue
+            best = best_in_cell(win, cell, cover)
+            if best is not None:
+                found.append(best)
+        return np.array(found).reshape(-1, 3)
+
+    def sightings(pts):
+        """For each point: [(u, v, image name)] of the images that see it, frame + occlusion checked."""
+        obs = [[] for _ in range(len(pts))]
+        in_frame = [[] for _ in range(len(pts))]
+        for i in usable:
+            u, v, ok = project_points(cams[i], rots[i], cam_xyz[i], pts)
+            for j in np.nonzero(ok)[0]:
+                in_frame[j].append((i, u[j], v[j]))
+        for j, seen in enumerate(in_frame):
+            if len(seen) < MIN_IMAGES_PER_GCP:
+                continue
+            p = pts[j]
+            R = OCCLUSION_MAX_DIST_M
+            try:
+                win, _, _ = load_dsm(dsm_path, (p[0] - R, p[1] - R, p[0] + R, p[1] + R), None)
+                top, step = float(np.nanmax(win.a)), max(win.px, win.py)
+            except GCPExtractionError:
+                win = None
+            for i, u, v in seen:
+                if win is None or not occluded(win, p, cam_xyz[i], top, step):
+                    obs[j].append((u, v, names[i]))
+        return obs
+
+    # --- search, then refine the grid inside images that have fewer than `target` GCPs
+    accepted = []                                         # (point, sightings)
+    per_image = dict((n, 0) for n in names)
+    cells, side, level = cells_for(covered, side0), side0, 0
+    while True:
+        new = search(cells, side)
+        tried = np.vstack([tried, new[:, :2]])
+        for p, o in zip(new, sightings(new)):
+            if len(o) >= MIN_IMAGES_PER_GCP:
+                accepted.append((p, o))
+                for _, _, n in o:
+                    per_image[n] += 1
+        short = [i for i in usable if per_image[names[i]] < target]
+        if not short or level >= DENSIFY_LEVELS:
+            break
+        level += 1
+        side = side0 / 2 ** level
+        mask = np.zeros(len(ppts), bool)
+        for i in short:
+            mask |= sees[i]
+        cells = cells_for(mask & covered, side)
+
+    if not accepted:
+        raise GCPExtractionError("No GCP found: no flat ground (slope < {} deg) seen by {} or more images."
+                                 .format(MAX_SLOPE_DEG, MIN_IMAGES_PER_GCP))
+    pts = np.array([p for p, _ in accepted])
+    obs = [o for _, o in accepted]
+    short = sorted(n for n in names if per_image[n] < target)
+    if short:
+        warnings.append("{} image(s) have fewer than {} GCPs (often photos near the ground, over water, "
+                        "trees or steep terrain): {}".format(
+                            len(short), target, ", ".join(
+                                "{} ({})".format(n, per_image[n]) for n in short[:8]) +
+                            (" ..." if len(short) > 8 else "")))
 
     lines, n_gcp = [], 0
     order = sorted(range(len(pts)), key=lambda j: (-pts[j][1], pts[j][0]))   # north->south, west->east
